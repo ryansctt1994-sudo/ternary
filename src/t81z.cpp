@@ -15,6 +15,7 @@
 #include <map>
 #include <bit>
 #include <charconv>
+#include <algorithm>
 
 namespace fs = std::filesystem;
 
@@ -111,8 +112,11 @@ struct TensorInfo {
     std::string name;
     std::vector<uint64_t> shape;
     std::string dtype;
-    uint64_t data_offset;
-    uint64_t data_size;
+    uint64_t data_offset = 0;
+    uint64_t data_size = 0;
+    uint64_t data_end = 0;
+    bool has_shape = false;
+    bool has_offsets = false;
 };
 
 std::vector<TensorInfo> parse_safetensors_header(const std::vector<uint8_t>& header) {
@@ -129,8 +133,11 @@ std::vector<TensorInfo> parse_safetensors_header(const std::vector<uint8_t>& hea
         if (key.find("__") == 0) { pos = key_end; continue; }  // skip metadata
 
         size_t colon = json.find(':', key_end);
+        if (colon == std::string::npos) break;
         size_t obj_start = json.find('{', colon);
+        if (obj_start == std::string::npos) break;
         size_t obj_end = json.find('}', obj_start);
+        if (obj_end == std::string::npos) break;
 
         TensorInfo t;
         t.name = key;
@@ -150,6 +157,7 @@ std::vector<TensorInfo> parse_safetensors_header(const std::vector<uint8_t>& hea
             size_t arr_end = json.find(']', arr_start);
             std::string nums = json.substr(arr_start + 1, arr_end - arr_start - 1);
             std::stringstream ss(nums);
+            t.has_shape = true;
             uint64_t dim;
             char comma;
             while (ss >> dim) {
@@ -166,14 +174,84 @@ std::vector<TensorInfo> parse_safetensors_header(const std::vector<uint8_t>& hea
             std::string nums = json.substr(arr_start + 1, arr_end - arr_start - 1);
             std::stringstream ss(nums);
             char comma;
-            ss >> t.data_offset >> comma >> t.data_size;
-            t.data_size -= t.data_offset;
+            uint64_t start = 0, end = 0;
+            ss >> start >> comma >> end;
+            if (!ss.fail()) {
+                t.has_offsets = true;
+                t.data_offset = start;
+                t.data_end = end;
+                t.data_size = end >= start ? end - start : 0;
+            }
         }
 
         tensors.push_back(t);
         pos = obj_end;
     }
     return tensors;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Safetensors loading with bounds validation. Any inconsistency is an error:
+// the converter must never emit a GGUF from a file it could not fully check.
+// ─────────────────────────────────────────────────────────────────────────────
+static uint64_t dtype_size(const std::string& d) {
+    if (d == "F64" || d == "I64" || d == "U64") return 8;
+    if (d == "F32" || d == "I32" || d == "U32") return 4;
+    if (d == "F16" || d == "BF16" || d == "I16" || d == "U16") return 2;
+    if (d == "I8" || d == "U8" || d == "BOOL") return 1;
+    return 0;  // unknown: span not checked, conversion will skip it
+}
+
+static bool load_safetensors(const fs::path& path, std::vector<uint8_t>& full,
+                             std::vector<TensorInfo>& tensors, std::string& err) {
+    constexpr uint64_t kMaxHeader = 100ull << 20;  // 100 MiB
+    std::error_code ec;
+    const uint64_t file_size = fs::file_size(path, ec);
+    if (ec) { err = "cannot stat file: " + ec.message(); return false; }
+    if (file_size < 8) { err = "file shorter than the 8-byte header length"; return false; }
+
+    std::ifstream f(path, std::ios::binary);
+    uint64_t header_size = 0;
+    if (!f.read(reinterpret_cast<char*>(&header_size), 8)) { err = "cannot read header length"; return false; }
+    if (header_size == 0 || header_size > file_size - 8) {
+        err = "header length " + std::to_string(header_size) + " exceeds file size " + std::to_string(file_size);
+        return false;
+    }
+    if (header_size > kMaxHeader) { err = "header length exceeds 100 MiB limit"; return false; }
+
+    std::vector<uint8_t> header(header_size);
+    if (!f.read(reinterpret_cast<char*>(header.data()), header_size)) { err = "truncated header"; return false; }
+    if (header.front() != '{' || std::find(header.begin(), header.end(), '}') == header.end()) {
+        err = "header is not a JSON object"; return false;
+    }
+
+    tensors = parse_safetensors_header(header);
+    if (tensors.empty()) { err = "no tensors found in header"; return false; }
+
+    const uint64_t data_region = file_size - 8 - header_size;
+    for (const auto& t : tensors) {
+        const std::string who = "tensor '" + t.name + "': ";
+        if (t.dtype.empty()) { err = who + "missing dtype"; return false; }
+        if (!t.has_shape) { err = who + "missing shape"; return false; }
+        if (!t.has_offsets) { err = who + "missing or malformed data_offsets"; return false; }
+        if (t.data_end < t.data_offset) { err = who + "data_offsets reversed"; return false; }
+        if (t.data_end > data_region) { err = who + "data_offsets past end of file"; return false; }
+        uint64_t elems = 1;
+        for (uint64_t d : t.shape) {
+            if (__builtin_mul_overflow(elems, d, &elems)) { err = who + "shape product overflows"; return false; }
+        }
+        if (const uint64_t sz = dtype_size(t.dtype)) {
+            uint64_t bytes = 0;
+            if (__builtin_mul_overflow(elems, sz, &bytes) || bytes != t.data_size) {
+                err = who + "shape x dtype size does not match data_offsets span"; return false;
+            }
+        }
+    }
+
+    full.resize(8 + header_size);
+    memcpy(full.data(), &header_size, 8);
+    memcpy(full.data() + 8, header.data(), header_size);
+    return true;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -299,33 +377,31 @@ Examples:
     if (fs::is_directory(input_path)) {
         for (const auto& entry : fs::directory_iterator(input_path)) {
             if (entry.path().extension() == ".safetensors") {
-                std::ifstream f(entry.path(), std::ios::binary);
-                uint64_t header_size;
-                f.read((char*)&header_size, 8);
-                std::vector<uint8_t> header(header_size);
-                f.read((char*)header.data(), header_size);
                 std::vector<uint8_t> full;
-                full.resize(8 + header_size);
-                memcpy(full.data(), &header_size, 8);
-                memcpy(full.data() + 8, header.data(), header_size);
+                std::vector<TensorInfo> tensors;
+                std::string err;
+                if (!load_safetensors(entry.path(), full, tensors, err)) {
+                    std::cerr << "error: " << entry.path().string() << ": " << err << "\n";
+                    return 1;
+                }
                 files.emplace_back(entry.path(), std::move(full));
-                auto tensors = parse_safetensors_header(header);
                 all_tensors.insert(all_tensors.end(), tensors.begin(), tensors.end());
             }
         }
     } else if (input_path.extension() == ".safetensors") {
-        std::ifstream f(input_path, std::ios::binary);
-        uint64_t header_size;
-        f.read((char*)&header_size, 8);
-        std::vector<uint8_t> header(header_size);
-        f.read((char*)header.data(), header_size);
-        std::vector<uint8_t> full(8 + header_size);
-        memcpy(full.data(), &header_size, 8);
-        memcpy(full.data() + 8, header.data(), header_size);
+        std::vector<uint8_t> full;
+        std::string err;
+        if (!load_safetensors(input_path, full, all_tensors, err)) {
+            std::cerr << "error: " << input_path.string() << ": " << err << "\n";
+            return 1;
+        }
         files.emplace_back(input_path, std::move(full));
-        all_tensors = parse_safetensors_header(header);
     } else {
         std::cerr << "No safetensors found\n";
+        return 1;
+    }
+    if (files.empty()) {
+        std::cerr << "error: no .safetensors files in " << input_path.string() << "\n";
         return 1;
     }
 
@@ -371,11 +447,19 @@ Examples:
             // Load + convert to float32
             std::vector<float> f32(n_elements);
             f.seekg(8 + *(uint64_t*)header.data() + t.data_offset);
-            if (t.dtype == "F16" || t.dtype == "BF16") {
+            if (t.dtype == "F16") {
                 std::vector<uint16_t> raw(n_elements);
                 f.read((char*)raw.data(), n_elements * 2);
                 for (uint64_t i = 0; i < n_elements; ++i)
                     f32[i] = fp16_to_fp32(raw[i]);
+            } else if (t.dtype == "BF16") {
+                // bfloat16 is the upper 16 bits of an IEEE-754 float32, not IEEE half.
+                std::vector<uint16_t> raw(n_elements);
+                f.read((char*)raw.data(), n_elements * 2);
+                for (uint64_t i = 0; i < n_elements; ++i) {
+                    uint32_t bits = uint32_t(raw[i]) << 16;
+                    memcpy(&f32[i], &bits, 4);
+                }
             } else if (t.dtype == "F32") {
                 f.read((char*)f32.data(), n_elements * 4);
             } else {
